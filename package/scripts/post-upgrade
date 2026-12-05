@@ -1,0 +1,18 @@
+#!/bin/sh
+# APKv3 post-upgrade：升级后按新代码重启服务；缺配置时补一次初始化。
+[ -x /etc/init.d/nas-web ] || exit 0
+
+# 1.0 的扁平配置文件会在 nasctl 首次运行时自动迁移到 /etc/config/nas-web
+if [ ! -r /etc/config/nas-web ] && [ -r /etc/nas-web/nas-web.conf ]; then
+	/usr/bin/nasctl url >/dev/null 2>&1
+fi
+
+if ! uci -q show nas-web >/dev/null 2>&1 || [ ! -f /etc/nas-web/filebrowser.db ]; then
+	/usr/bin/nasctl setup || echo "nas-web: 升级完成，但需要手动初始化：nasctl setup"
+	exit 0
+fi
+# 新装的 LuCI 菜单/ACL 要重启 rpcd 才会被读到
+/etc/init.d/rpcd restart 2>/dev/null
+/etc/init.d/nas-web enable 2>/dev/null
+/etc/init.d/nas-web restart || echo "nas-web: 升级后重启失败，运行 nasctl logs 排查"
+exit 0

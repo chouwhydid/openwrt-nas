@@ -1,0 +1,31 @@
+{
+	"admin/nas/nas-web": {
+		"title": "轻 NAS",
+		"order": 50,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-nas-web" ],
+			"uci": { "nas-web": true }
+		}
+	},
+
+	"admin/nas/nas-web/settings": {
+		"title": "设置",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "nas-web/settings"
+		}
+	},
+
+	"admin/nas/nas-web/status": {
+		"title": "状态",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "nas-web/status"
+		}
+	}
+}

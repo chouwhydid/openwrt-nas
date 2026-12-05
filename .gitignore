@@ -1,0 +1,9 @@
+# 签名密钥对：首次 build 自动生成，私钥绝不能进仓库
+keys/
+
+# 上游二进制与打包产物，用 pre-download.sh / package/build-apk.sh 现生成
+binary/
+dist/
+package/.stage/
+
+.DS_Store

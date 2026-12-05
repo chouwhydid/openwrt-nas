@@ -1,0 +1,7 @@
+#!/bin/sh
+# APKv3 pre-deinstall：卸载前停服务，避免进程持有已删除的二进制。
+[ -x /etc/init.d/nas-web ] || exit 0
+/etc/init.d/nas-web stop 2>/dev/null
+/etc/init.d/nas-web disable 2>/dev/null
+rm -f /etc/rc.d/*nas-web 2>/dev/null
+exit 0

@@ -1,0 +1,639 @@
+#!/bin/sh
+# nasctl — GL.iNet 轻 NAS 运维命令
+set -u
+
+PKG=nas-web
+SEC=main
+CONF=/etc/nas-web/nas-web.conf
+SVC=/etc/init.d/nas-web
+GH_BASE="https://github.com/filebrowser/filebrowser/releases/download"
+
+# filebrowser（Go）在 HOME/USER 缺失时会回退去 exec getent，BusyBox 没有这个 applet，
+# 而 apk 脚本 / procd 启动环境恰好不带这两个变量。
+[ -n "${HOME:-}" ] || HOME=/root
+[ -n "${USER:-}" ] || USER=$(id -un 2>/dev/null || echo root)
+export HOME USER
+
+say() { echo "==> $*"; }
+die() { echo "xx  $*" >&2; exit 1; }
+
+# 配置存在 UCI（/etc/config/nas-web，section nas-web.main），LuCI 管理页读写同一份。
+uci_get() { uci -q get "$PKG.$SEC.$1" 2>/dev/null; }
+uci_set() { uci -q set "$PKG.$SEC.$1=$2" >/dev/null; }
+uci_ready() { uci -q show "$PKG" >/dev/null 2>&1; }
+
+# uci set 不会新建 /etc/config/<pkg>，必须先把文件写出来
+ensure_uci() {
+	uci_ready && return 0
+	mkdir -p /etc/config || return 1
+	printf "config nas '%s'\n" "$SEC" >"/etc/config/$PKG" 2>/dev/null || return 1
+	uci_ready
+}
+
+# 1.0 的扁平配置自动迁移一次
+migrate_conf() {
+	[ -r "$CONF" ] || return 0
+	uci_ready && return 0
+	. "$CONF"
+	ensure_uci || return 1
+	[ -n "${NAS_ROOT:-}" ] && uci_set root "$NAS_ROOT"
+	[ -n "${NAS_ADDR:-}" ] && uci_set addr "$NAS_ADDR"
+	[ -n "${NAS_PORT:-}" ] && uci_set port "$NAS_PORT"
+	[ -n "${NAS_BIN:-}" ] && uci_set bin "$NAS_BIN"
+	[ -n "${NAS_DB:-}" ] && uci_set db "$NAS_DB"
+	[ -n "${NAS_CACHE_DIR:-}" ] && uci_set cache_dir "$NAS_CACHE_DIR"
+	[ -n "${NAS_IMAGE_PROCESSORS:-}" ] && uci_set threads "$NAS_IMAGE_PROCESSORS"
+	[ -n "${NAS_NICE:-}" ] && uci_set nice "$NAS_NICE"
+	[ -n "${NAS_EXTRA_FLAGS:-}" ] && uci_set extra_flags "$NAS_EXTRA_FLAGS"
+	uci -q commit "$PKG" >/dev/null || return 1
+	mv "$CONF" "$CONF.old" 2>/dev/null
+	say "配置已迁移到 /etc/config/$PKG（旧文件备份为 $CONF.old）"
+}
+
+migrate_conf
+
+BIN=$(uci_get bin)
+BIN=${BIN:-/usr/bin/filebrowser}
+DB=$(uci_get db)
+DB=${DB:-/etc/nas-web/filebrowser.db}
+ROOT=$(uci_get root)
+ADDR=$(uci_get addr)
+ADDR=${ADDR:-0.0.0.0}
+PORT=$(uci_get port)
+PORT=${PORT:-8080}
+CACHE=$(uci_get cache_dir)
+THREADS=$(uci_get threads)
+THREADS=${THREADS:-2}
+NICE=$(uci_get nice)
+NICE=${NICE:-10}
+EXTRA=$(uci_get extra_flags)
+TTL=$(uci_get token_ttl)
+TTL=${TTL:-1h}
+
+fetch() {
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL --connect-timeout 20 --retry 2 -o "$2" "$1"
+	elif command -v wget >/dev/null 2>&1; then
+		wget -q -O "$2" "$1"
+	else
+		return 127
+	fi
+}
+
+port_listening() {
+	_hex=$(printf '%04X' "$1" 2>/dev/null) || return 1
+	grep -qi ":$_hex .* 0A " /proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
+
+port_free() {
+	[ -n "$1" ] || return 0
+	! port_listening "$1"
+}
+
+PASS_FILE=/tmp/gl-inet-nas-pass.txt
+
+lan_ip() {
+	_ip=$(uci -q get network.lan.ipaddr 2>/dev/null)
+	[ -n "$_ip" ] || _ip=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
+	[ -n "$_ip" ] || _ip=127.0.0.1
+	echo "$_ip"
+}
+
+gen_pass() {
+	_p=$(tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 14)
+	echo "${_p:-nas12345678x}"
+}
+
+# bbolt 的库文件是独占锁：服务在跑时任何 `filebrowser -d $DB ...` 都打不开，
+# 一路等到超时只甩一句 "Error: timeout"。所以改账号、备份数据库必须先停服务。
+# 用 trap 兜住中途报错和 Ctrl-C，否则用户面对的是「NAS 悄悄停了」。
+DB_STOPPED_BY_ME=0
+
+db_lock_take() {
+	$SVC running >/dev/null 2>&1 || return 0
+	DB_STOPPED_BY_ME=1
+	trap db_lock_release EXIT HUP INT TERM
+	say "暂时停止服务以取得数据库锁（操作完自动恢复）"
+	$SVC stop >/dev/null 2>&1 || die "停止服务失败：$SVC stop"
+	# 信号发出到进程真正退出、文件锁释放之间有间隔，立刻动手照样超时
+	_n=0
+	while [ $_n -lt 5 ] && $SVC running >/dev/null 2>&1; do
+		sleep 1
+		_n=$((_n + 1))
+	done
+	$SVC running >/dev/null 2>&1 && die "服务停不掉，数据库锁仍在"
+}
+
+db_lock_release() {
+	[ "$DB_STOPPED_BY_ME" = 1 ] || return 0
+	DB_STOPPED_BY_ME=0
+	trap - EXIT HUP INT TERM
+	if ! $SVC start >/dev/null 2>&1; then
+		echo "xx  数据库操作已完成，但服务启动失败：运行 nasctl logs 排查" >&2
+		return 0
+	fi
+	# $SVC start 返回时 filebrowser 还在开 bolt，端口约 1s 后才监听。
+	# 不等的话 nasctl 一退出用户就点开网页，看到的是「无法访问」。
+	_i=0
+	while [ $_i -lt 10 ] && ! port_listening "$PORT"; do
+		sleep 1
+		_i=$((_i + 1))
+	done
+	if port_listening "$PORT"; then
+		say "服务已恢复（$PORT 已监听）"
+	else
+		say "服务已启动，但 $PORT 还没监听：稍后 nasctl status 确认"
+	fi
+}
+
+# 在已挂载的可移动存储里挑容量最大的挂载点（排除系统盘）
+detect_root() {
+	_best=""
+	_kb=0
+	while read -r dev mnt _rest; do
+		case "$mnt" in
+			/ | /overlay | /rom | /tmp | /dev | /proc | /sys) continue ;;
+		esac
+		case "$dev" in
+			/dev/sd[a-z][0-9] | /dev/sd[a-z][0-9][0-9] | /dev/mmcblk[0-9]p[0-9] | /dev/nvme[0-9]n[0-9]p[0-9]) ;;
+			*) continue ;;
+		esac
+		_k=$(df -k "$mnt" 2>/dev/null | awk 'NR==2{print $2}')
+		[ -n "$_k" ] || continue
+		if [ "$_k" -gt "$_kb" ]; then
+			_kb=$_k
+			_best=$mnt
+		fi
+	done </proc/mounts
+	echo "$_best"
+}
+
+# 日志在 logd 的内存环形缓冲里（/sbin/logd -S 128），没法只删某几行，
+# 也不能清空——那会连带抹掉其它服务的记录。所以「清理」是往 syslog 里插一条标记，
+# 显示时只取标记之后的行。重启后缓冲和标记一起消失，无需额外维护。
+LOG_MARK='日志已清空'
+
+# nas_log [行数]：本服务的日志，且只保留最后一次清理标记之后的部分
+nas_log() {
+	logread 2>/dev/null | grep -iE 'nas-web|filebrowser' | awk -v m="$LOG_MARK" '
+		{ line[NR] = $0; if (index($0, m) > 0) cut = NR }
+		END { for (i = (cut ? cut : 1); i <= NR; i++) print line[i] }
+	' | tail -n "${1:-30}"
+}
+
+write_uci() {
+	mkdir -p /etc/nas-web || die "无法创建 /etc/nas-web"
+	ensure_uci || die "无法创建 /etc/config/$PKG"
+	uci_set root "$ROOT"
+	uci_set addr "$ADDR"
+	uci_set port "$PORT"
+	uci_set bin "$BIN"
+	uci_set db "$DB"
+	uci_set cache_dir "$CACHE"
+	uci_set threads "$THREADS"
+	uci_set nice "$NICE"
+	uci_set extra_flags "$EXTRA"
+	uci_set token_ttl "$TTL"
+	uci -q commit "$PKG" || die "uci commit 失败（/etc/config/$PKG 不可写？）"
+}
+
+usage() {
+	cat <<'EOF'
+nasctl — GL.iNet 轻 NAS 运维命令
+
+  nasctl setup [--root 目录] [--port 端口] [--password 密码]
+                                首次初始化（安装包安装后自动执行一次）
+  nasctl status                 运行状态、目录容量、日志摘要
+  nasctl url                    打印局域网访问地址（可扫二维码/记手机）
+  nasctl start|stop|restart     启停服务
+  nasctl enable|disable         开机自启
+  nasctl logs [行数]             最近日志（默认 30 行）
+  nasctl log-clear              清理日志显示（插入分隔标记，不动其它服务的日志）
+  nasctl users                  列出所有账号
+  nasctl passwd [用户] [密码]     修改密码（留空则随机生成）
+  nasctl adduser <用户> <密码> [ro]  新增账号，ro=只读
+  nasctl deluser <用户>          删除账号
+  nasctl set <KEY> <值>          改配置，如 nasctl set port 9000
+                                KEY：root/addr/port/cache_dir/threads/nice/extra_flags
+                                /token_ttl（登录有效期，如 30m、1h、12h）
+                                （1.0 的 NAS_PORT 这类旧写法仍然可用）
+  nasctl json                   输出一行 JSON 状态（LuCI 管理页在用）
+  nasctl cache-clean            清空缩略图缓存
+  nasctl backup [目录]           备份数据库+配置（默认 /root/nas-web-backup）
+  nasctl upgrade [--version V] [--mirror 前缀] [--url 地址]
+  nasctl help                   本帮助
+EOF
+}
+
+cmd=${1:-status}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+setup | help | -h | --help) ;;
+*)
+	uci_ready || die "未找到 /etc/config/$PKG，请先执行： nasctl setup"
+	;;
+esac
+
+case "$cmd" in
+setup)
+	# 首次安装（或重装）后初始化：探测存储目录 -> 写配置 -> 建管理员 -> 启动
+	USER_NAME=admin
+	PASSWORD=""
+	BRAND="轻 NAS"
+	RESET_DB=0
+	PORT_SET=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--root) ROOT=${2:-}; shift 2 ;;
+		--port) PORT=${2:-}; PORT_SET=1; shift 2 ;;
+		--user) USER_NAME=${2:-}; shift 2 ;;
+		--password) PASSWORD=${2:-}; shift 2 ;;
+		--brand) BRAND=${2:-}; shift 2 ;;
+		--reset-db) RESET_DB=1; shift ;;
+		*) die "setup 未知参数：$1" ;;
+		esac
+	done
+	[ -x "$BIN" ] || die "找不到 $BIN"
+	case "$PORT" in '' | *[!0-9]*) die "端口必须是数字" ;; esac
+	[ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || die "端口范围 1-65535"
+	if [ ! -d "$ROOT" ] || [ -z "$ROOT" ]; then
+		say "自动探测存储目录"
+		ROOT=$(detect_root)
+	fi
+	[ -n "$ROOT" ] && [ -d "$ROOT" ] ||
+		die "未检测到已挂载的 USB 硬盘。插好硬盘后用 nasctl setup --root /mnt/sda1 初始化（mount | grep sd 可看挂载点）"
+	[ -n "$CACHE" ] || CACHE="$ROOT/.nas-web-cache"
+	# 没显式指定端口时，端口被占用就顺延，避免装完直接起不来
+	if [ "$PORT_SET" = 0 ] && ! port_free "$PORT"; then
+		WANT=$PORT
+		n=0
+		while ! port_free "$PORT"; do
+			PORT=$((PORT + 1))
+			n=$((n + 1))
+			[ $n -ge 20 ] && {
+				PORT=$WANT
+				break
+			}
+		done
+		[ "$PORT" != "$WANT" ] && say "端口 $WANT 被占用，改用 $PORT"
+	fi
+	say "存储目录：$ROOT"
+	write_uci
+	say "写入 /etc/config/$PKG"
+	[ -f "$DB" ] && [ "$RESET_DB" = 1 ] && rm -f "$DB"
+	if [ ! -f "$DB" ]; then
+		if [ -z "$PASSWORD" ]; then
+			PASSWORD=$(gen_pass)
+		fi
+		[ ${#PASSWORD} -ge 12 ] || die "密码至少 12 位"
+		"$BIN" -d "$DB" config init -r "$ROOT" -a "$ADDR" -p "$PORT" \
+			--minimumPasswordLength 12 --hideDotfiles --locale zh-cn \
+			--branding.name "$BRAND" --branding.disableExternal ||
+			die "初始化数据库失败（$DB 是否可写？）"
+		if ! "$BIN" -d "$DB" users add "$USER_NAME" "$PASSWORD" \
+			--perm.admin --scope / --hideDotfiles --locale zh-cn --viewMode mosaic; then
+			rm -f "$DB"
+			die "创建管理员失败：密码需 >=12 位且不能是常见弱密码（12345678、Aa12345678 之类会被拒绝）"
+		fi
+		chmod 700 /etc/nas-web
+		chmod 600 "$DB"
+		SHOW_PWD=$PASSWORD
+		echo "$PASSWORD" >"$PASS_FILE" 2>/dev/null && chmod 600 "$PASS_FILE" 2>/dev/null
+	else
+		say "数据库已存在，沿用现有账号（要重建： nasctl setup --reset-db）"
+		SHOW_PWD="（沿用原有密码，忘记就用 nasctl passwd $USER_NAME 重置）"
+	fi
+	$SVC enable 2>/dev/null || say "设置开机自启失败，请检查 /etc/rc.common"
+	$SVC restart || say "服务启动失败，运行 nasctl logs 排查"
+	i=0
+	while [ $i -lt 15 ]; do
+		port_listening "$PORT" && break
+		sleep 1
+		i=$((i + 1))
+	done
+	echo ""
+	echo "==================== 就绪 ===================="
+	echo "  访问地址   http://$(lan_ip):$PORT"
+	echo "  用户名     $USER_NAME"
+	echo "  密码       $SHOW_PWD"
+	[ -f "$PASS_FILE" ] && echo "  密码文件   $PASS_FILE（登录后请删除： rm -f $PASS_FILE）"
+	echo "  媒体目录   $ROOT"
+	echo "  运维命令   nasctl status | nasctl logs | nasctl help"
+	echo "=============================================="
+	;;
+status)
+	if $SVC running 2>/dev/null; then
+		ST=运行中
+	else
+		ST=未运行
+	fi
+	echo "服务状态 : $ST"
+	echo "开机自启 : $(ls /etc/rc.d/ 2>/dev/null | grep -q nas-web && echo 已开启 || echo 未开启)"
+	echo "引擎版本 : $("$BIN" version 2>/dev/null | head -n1)"
+	echo "根目录   : $ROOT"
+	echo "访问地址 : http://$(lan_ip):$PORT   (监听 $ADDR:$PORT)"
+	if port_listening "$PORT"; then
+		echo "端口     : $PORT 正在监听"
+	else
+		echo "端口     : $PORT 未监听（服务可能未启动）"
+	fi
+	echo "硬盘容量 :"
+	df -h "$ROOT" 2>/dev/null | awk 'NR==2{printf "           总计 %s  已用 %s  可用 %s\n", $2, $3, $4}'
+	[ -n "$CACHE" ] && du -sh "$CACHE" 2>/dev/null | awk '{printf "缩略图   : %s (%s)\n", $1, "'"$CACHE"'"}'
+	[ -f "$DB" ] && ls -lh "$DB" | awk '{printf "数据库   : %s\n", $5}'
+	echo "系统负载 :"
+	uptime 2>/dev/null | sed 's/^/           /'
+	awk '/MemTotal/{t=int($2/1024)} /MemAvailable/{a=int($2/1024)} END{if(t)printf "内存     : 总计 %sMB 可用 %sMB\n", t, a}' /proc/meminfo 2>/dev/null
+	echo "最近日志 :"
+	nas_log 5 | sed 's/^/           /'
+	;;
+json)
+	# 给 LuCI 状态页用的一行 JSON，字符串字段全部转义
+	_jstr() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+	_jkv() { printf '"%s":"%s",' "$1" "$(_jstr "$2")"; }
+	if $SVC running 2>/dev/null; then _run=true; else _run=false; fi
+	if port_listening "$PORT"; then _lsn=true; else _lsn=false; fi
+	if ls /etc/rc.d/ 2>/dev/null | grep -q 'nas-web'; then _auto=true; else _auto=false; fi
+	_df3=$(df -h "$ROOT" 2>/dev/null | awk 'NR==2{print $2"|"$3"|"$4}')
+	_dt=${_df3%%|*}
+	_rest=${_df3#*|}
+	_du=${_rest%%|*}
+	_dfree=${_rest#*|}
+	# BusyBox 的 timeout applet 在这套固件里没编进去（/usr/bin/timeout 只是空壳软链），
+	# 用它会直接 applet not found 把结果吞成 0，所以这里只能裸 du。
+	_ck=$(du -sk "$CACHE" 2>/dev/null | awk '{print $1}')
+	_dk=$(wc -c <"$DB" 2>/dev/null | tr -d ' ')
+	printf '{'
+	_jkv url "http://$(lan_ip):$PORT"
+	_jkv addr "$ADDR"
+	_jkv port "$PORT"
+	_jkv root "$ROOT"
+	_jkv cache_dir "$CACHE"
+	_jkv threads "$THREADS"
+	_jkv nice "$NICE"
+	_jkv token_ttl "$TTL"
+	_jkv extra "$EXTRA"
+	_jkv engine "$("$BIN" version 2>/dev/null | head -n1)"
+	_jkv disk_total "$_dt"
+	_jkv disk_used "$_du"
+	_jkv disk_free "$_dfree"
+	_jkv cache_kb "${_ck:-0}"
+	_jkv db_kb "$(( ${_dk:-0} / 1024 ))"
+	_jkv mem_total "$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null)"
+	_jkv mem_avail "$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null)"
+	_jkv load "$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)"
+	printf '"running":%s,' "$_run"
+	printf '"listening":%s,' "$_lsn"
+	printf '"autostart":%s,' "$_auto"
+	printf '"log":['
+	nas_log 20 |
+		sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{printf "%s\"%s\"", (NR>1?",":""), $0}'
+	printf ']}\n'
+	;;
+url)
+	echo "http://$(lan_ip):$PORT"
+	;;
+start | stop | restart | reload | enable | disable)
+	$SVC "$cmd" || die "$cmd 执行失败"
+	[ "$cmd" = start ] || [ "$cmd" = restart ] || [ "$cmd" = reload ] || exit 0
+	i=0
+	while [ $i -lt 10 ]; do
+		port_listening "$PORT" && break
+		sleep 1
+		i=$((i + 1))
+	done
+	if port_listening "$PORT"; then
+		say "运行中： http://$(lan_ip):$PORT"
+	else
+		# 这里故意不过滤清理标记：刚点过「清理日志」又启动失败时，报错行必须看得见
+		warn_log=$(logread 2>/dev/null | grep -iE 'nas-web|filebrowser' | tail -n 5)
+		echo "端口 $PORT 未监听。最近日志："
+		echo "${warn_log:-（无日志，试试 logread | tail -50）}"
+	fi
+	;;
+logs)
+	nas_log "${1:-30}"
+	;;
+log-clear)
+	logger -t nas-web -p user.notice "${LOG_MARK}（$(date '+%Y-%m-%d %H:%M:%S')），此行以上的旧记录不再显示" ||
+		die "写入标记失败：logger 不可用？"
+	say "已插入清理标记，日志从这一行开始显示"
+	say "旧记录仍在 logd 内存缓冲里，只是不再显示；重启后缓冲区自动清空"
+	;;
+users)
+	[ -f "$DB" ] || die "数据库不存在：$DB"
+	db_lock_take
+	"$BIN" -d "$DB" users ls 2>/dev/null || die "读取账号失败"
+	db_lock_release
+	;;
+passwd)
+	[ -f "$DB" ] || die "数据库不存在"
+	USR=${1:-admin}
+	NPW=${2:-}
+	if [ -z "$NPW" ]; then
+		NPW=$(gen_pass)
+		say "新密码（自动生成）：$NPW"
+	fi
+	[ ${#NPW} -ge 12 ] || die "密码至少 12 位"
+	db_lock_take
+	if ! "$BIN" -d "$DB" users update "$USR" -p "$NPW" 2>/tmp/nasctl-err; then
+		tail -n 3 /tmp/nasctl-err >&2
+		die "修改失败（账号不存在，或密码太短/是常见弱密码）"
+	fi
+	db_lock_release
+	rm -f /tmp/nasctl-err
+	if [ -f "$PASS_FILE" ]; then
+		rm -f "$PASS_FILE"
+		say "已顺手删除初始密码文件 $PASS_FILE"
+	fi
+	say "已更新 $USR 的密码"
+	;;
+adduser)
+	[ -f "$DB" ] || die "数据库不存在"
+	[ $# -ge 2 ] || die "用法： nasctl adduser <用户名> <密码> [ro]"
+	USR=$1
+	NPW=$2
+	RO=${3:-}
+	[ ${#NPW} -ge 12 ] || die "密码至少 12 位"
+	if [ "$RO" = ro ]; then
+		ARGS="--perm.create=false --perm.modify=false --perm.rename=false --perm.delete=false --perm.execute=false --perm.share=false"
+	else
+		ARGS=""
+	fi
+	# shellcheck disable=SC2086
+	db_lock_take
+	if ! "$BIN" -d "$DB" users add "$USR" "$NPW" --scope / --hideDotfiles --locale zh-cn $ARGS 2>/tmp/nasctl-err; then
+		tail -n 3 /tmp/nasctl-err >&2
+		die "创建失败（用户名需只含字母数字下划线连字符；密码>=12 位且不能是常见弱密码）"
+	fi
+	db_lock_release
+	rm -f /tmp/nasctl-err
+	say "已创建账号 $USR$([ "$RO" = ro ] && echo '（只读）')"
+	;;
+deluser)
+	[ $# -ge 1 ] || die "用法： nasctl deluser <用户名>"
+	[ "$1" != admin ] || {
+		echo "admin 是唯一管理员，删除后将无法登录网页。"
+		printf "仍要删除？[y/N] "
+		read ans
+		case "$ans" in y | Y) ;; *) die "已取消" ;; esac
+	}
+	db_lock_take
+	"$BIN" -d "$DB" users rm "$1" || die "删除失败：账号不存在？"
+	db_lock_release
+	say "已删除账号 $1"
+	;;
+set)
+	[ $# -ge 2 ] || die "用法： nasctl set <KEY> <值>"
+	KEY=$1
+	VAL=$2
+	# 兼容 1.0 的 NAS_XXX 写法
+	case "$KEY" in
+	NAS_ROOT) KEY=root ;;
+	NAS_ADDR) KEY=addr ;;
+	NAS_PORT) KEY=port ;;
+	NAS_BIN) KEY=bin ;;
+	NAS_DB) KEY=db ;;
+	NAS_CACHE_DIR) KEY=cache_dir ;;
+	NAS_IMAGE_PROCESSORS) KEY=threads ;;
+	NAS_NICE) KEY=nice ;;
+	NAS_EXTRA_FLAGS) KEY=extra_flags ;;
+	esac
+	case "$KEY" in
+	root | addr | port | cache_dir | threads | nice | extra_flags | bin | db | token_ttl) ;;
+	*) die "不支持的 KEY（root/addr/port/cache_dir/threads/nice/extra_flags/token_ttl）" ;;
+	esac
+	case "$VAL" in
+	*' '*) die "值不能包含空格" ;;
+	esac
+	case "$KEY" in
+	token_ttl)
+		# 和设置页的 /^[0-9]+[smhd]$/i 对齐：必须是「一串数字 + 一个单位」。
+		# filebrowser 对解析不了的值不报错，进程照起，只是悄悄退回内置默认 2h，
+		# 所以这里要拦住 1h2m、10 这种看着像但其实无效写法。
+		case "$VAL" in
+		[0-9]*[sSmMdDhH]) ;;
+		*) die "token_ttl 格式不对：数字紧跟单位 s/m/h/d，例如 30m、1h、12h" ;;
+		esac
+		num=${VAL%[sSmMdDhH]}
+		case "$num" in '' | *[!0-9]*) die "token_ttl 格式不对：数字紧跟单位 s/m/h/d，例如 30m、1h" ;; esac
+		;;
+	port)
+		case "$VAL" in '' | *[!0-9]*) die "port 必须是数字" ;; esac
+		[ "$VAL" -ge 1 ] && [ "$VAL" -le 65535 ] || die "端口范围 1-65535"
+		;;
+	root | cache_dir)
+		# ${VAL#/} 去掉开头的 / 后没变化 => 本来就不是绝对路径
+		if [ "$VAL" != "" ] && [ "$VAL" = "${VAL#/}" ]; then
+			die "$KEY 必须是绝对路径（以 / 开头）"
+		fi
+		if [ "$KEY" = root ] && [ "$VAL" = "" ]; then
+			die "root 不能留空"
+		fi
+		;;
+	nice)
+		case "$VAL" in '' | *[!0-9]*) die "nice 必须是 0-19 的数字" ;; esac
+		[ "$VAL" -le 19 ] || die "nice 范围 0-19"
+		;;
+	threads)
+		case "$VAL" in '' | *[!0-9]*) die "threads 必须是数字" ;; esac
+		;;
+	esac
+	ensure_uci || die "无法创建 /etc/config/$PKG"
+	uci_set "$KEY" "$VAL"
+	uci -q commit "$PKG" || die "uci commit 失败（/etc/config/$PKG 不可写？）"
+	say "$KEY=$VAL 已写入，正在重启服务"
+	exec $SVC restart
+	;;
+cache-clean)
+	[ -n "$CACHE" ] || die "NAS_CACHE_DIR 未配置"
+	[ -d "$CACHE" ] || {
+		echo "缓存目录不存在，无需清理"
+		exit 0
+	}
+	echo "将清空 $CACHE（仅缩略图/预览缓存，不动原始文件）"
+	printf "确认？[y/N] "
+	read ans
+	case "$ans" in
+	y | Y)
+		find "$CACHE" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null ||
+			{
+				$SVC stop
+				rm -rf "$CACHE"
+				mkdir -p "$CACHE"
+				$SVC start
+			}
+		say "已清空缓存"
+		;;
+	*) echo "已取消" ;;
+	esac
+	;;
+backup)
+	DEST=${1:-/root/nas-web-backup}
+	mkdir -p "$DEST" || die "无法创建 $DEST"
+	STAMP=$(date +%Y%m%d-%H%M%S)
+	# bolt 是带页内事务的库文件，服务写的时候热拷可能拿到撕裂的副本——
+	# 备份恰恰是要拿来恢复的，宁可停三秒也不能拷出个打不开的
+	db_lock_take
+	cp "$DB" "$DEST/filebrowser.db.$STAMP" && cp "/etc/config/$PKG" "$DEST/nas-web.$STAMP"
+	_rc=$?
+	db_lock_release
+	[ $_rc -eq 0 ] || die "备份失败：$DEST 是否可写、磁盘空间是否够"
+	say "已备份到 $DEST（filebrowser.db.$STAMP / nas-web.$STAMP）"
+	;;
+upgrade)
+	VER=""
+	MIRROR=""
+	URL=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--version) VER=${2:-}; shift 2 ;;
+		--mirror) MIRROR=${2:-}; shift 2 ;;
+		--url) URL=${2:-}; shift 2 ;;
+		*) die "upgrade 未知参数：$1" ;;
+		esac
+	done
+	[ -n "$URL" ] || [ -n "$VER" ] || die "用法： nasctl upgrade --version 2.63.23 [--mirror https://ghproxy.net/]"
+	case "$(uname -m)" in
+	aarch64 | arm64) ARCH=arm64 ;;
+	armv7* | armv8*) ARCH=armv7 ;;
+	x86_64) ARCH=amd64 ;;
+	*) die "未识别架构" ;;
+	esac
+	if [ -n "$URL" ]; then
+		DL=$URL
+		NAME=$(basename "$URL")
+	else
+		NAME="linux-$ARCH-filebrowser.tar.gz"
+		DL="$GH_BASE/v$VER/$NAME"
+		[ -n "$MIRROR" ] && DL="$MIRROR$DL"
+	fi
+	T=/tmp/nas-upgrade-$$
+	mkdir -p "$T"
+	say "下载 $DL"
+	fetch "$DL" "$T/pkg" || {
+		rm -rf "$T"
+		die "下载失败"
+	}
+	case "$NAME" in
+	*.tar.gz | *.tgz) tar -xzf "$T/pkg" -C "$T" || die "解压失败" ;;
+	*.zip) command -v unzip >/dev/null 2>&1 || die "需要 unzip"; unzip -o "$T/pkg" -d "$T" >/dev/null ;;
+	*) cp "$T/pkg" "$T/filebrowser" ;;
+	esac
+	[ -f "$T/filebrowser" ] || die "未找到 filebrowser 文件"
+	head -c 4 "$T/filebrowser" | grep -aq 'ELF' || die "不是 ELF 可执行文件"
+	$SVC running && $SVC stop
+	cp "$BIN" "$BIN.old.$(date +%s)" 2>/dev/null
+	chmod +x "$T/filebrowser"
+	mv "$T/filebrowser" "$BIN" || die "替换失败"
+	rm -rf "$T"
+	say "新版本： $("$BIN" version 2>/dev/null | head -n1)"
+	exec $SVC start
+	;;
+help | -h | --help)
+	usage
+	;;
+*)
+	die "未知命令：$cmd（nasctl help 查看用法）"
+	;;
+esac

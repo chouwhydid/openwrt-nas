@@ -1,0 +1,53 @@
+#!/bin/sh
+# 硬盘热插拔时同步 nas-web 服务状态
+[ -x /etc/init.d/nas-web ] || exit 0
+uci -q show nas-web >/dev/null 2>&1 || exit 0
+
+# 服务被 nasctl disable 时不自动拉起
+ls /etc/rc.d/ 2>/dev/null | grep -q 'nas-web' || exit 0
+
+ROOT=$(uci -q get nas-web.main.root)
+
+case "$ACTION" in
+	add | remove | change) ;;
+	*) exit 0 ;;
+esac
+
+case "$DEVNAME" in
+	/dev/sd[a-z]*) ;;
+	*) exit 0 ;;
+esac
+
+# $ROOT 是否落在某个真实块设备挂载点之下
+root_ready() {
+	[ -n "$ROOT" ] && [ -d "$ROOT" ] || return 1
+	awk -v r="$ROOT" '
+		$2 == "/" || $2 == "/overlay" || $2 == "/rom" || $2 == "/tmp" { next }
+		($2 == r || index(r, $2 "/") == 1) && $1 ~ /^\/dev\// { found = 1 }
+		END { exit(found ? 0 : 1) }
+	' /proc/mounts
+}
+
+sync_service() {
+	if /etc/init.d/nas-web running; then
+		root_ready || {
+			logger -t nas-web "存储已不可用，停止服务"
+			/etc/init.d/nas-web stop
+		}
+	else
+		root_ready && {
+			logger -t nas-web "存储就绪，启动服务"
+			/etc/init.d/nas-web start
+		}
+	fi
+}
+
+if [ "$ACTION" = add ]; then
+	# 放到后台等 automount 完成，避免阻塞其它 hotplug 处理
+	(
+		sleep 5
+		sync_service
+	) &
+else
+	sync_service
+fi

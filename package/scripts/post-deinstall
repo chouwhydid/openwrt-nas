@@ -1,0 +1,6 @@
+#!/bin/sh
+# APKv3 post-deinstall：程序文件已由 apk 删除，这里只清理临时密码并提示用户数据去向。
+rm -f /tmp/gl-inet-nas-pass.txt
+/etc/init.d/rpcd restart 2>/dev/null
+echo "nas-web: 已卸载。账号与设置仍保留在 /etc/nas-web/filebrowser.db 和 /etc/config/nas-web（硬盘上的文件不受影响）；彻底清理请执行 rm -rf /etc/nas-web && uci -q delete nas-web && uci commit"
+exit 0

@@ -1,0 +1,102 @@
+#!/bin/sh /etc/rc.common
+# nas-web: GL.iNet 轻 NAS 网页服务（引擎 filebrowser）
+# 配置在 UCI：/etc/config/nas-web 的 nas-web.main（改完 uci commit 后 restart 生效）
+START=99
+STOP=10
+USE_PROCD=1
+
+PKG=nas-web
+SEC=main
+
+u() { uci -q get "$PKG.$SEC.$1" 2>/dev/null; }
+config_ready() { uci -q show "$PKG" >/dev/null 2>&1; }
+
+load_config() {
+	BIN=$(u bin)
+	BIN=${BIN:-/usr/bin/filebrowser}
+	DB=$(u db)
+	DB=${DB:-/etc/nas-web/filebrowser.db}
+	ROOT=$(u root)
+	ADDR=$(u addr)
+	ADDR=${ADDR:-0.0.0.0}
+	PORT=$(u port)
+	PORT=${PORT:-8080}
+	CACHE=$(u cache_dir)
+	THREADS=$(u threads)
+	THREADS=${THREADS:-2}
+	NICE=$(u nice)
+	NICE=${NICE:-10}
+	EXTRA=$(u extra_flags)
+	TTL=$(u token_ttl)
+	TTL=${TTL:-1h}
+}
+
+# 服务目录必须落在真实挂载的存储设备上（排除系统盘/临时盘）
+root_mounted() {
+	[ -n "$ROOT" ] || return 1
+	awk -v r="$ROOT" '
+		$2 == "/" || $2 == "/overlay" || $2 == "/rom" || $2 == "/tmp" ||
+		$2 == "/dev" || $2 == "/proc" || $2 == "/sys" { next }
+		($2 == r || index(r, $2 "/") == 1) && $1 ~ /^\/dev\// { found = 1 }
+		END { exit(found ? 0 : 1) }
+	' /proc/mounts
+}
+
+# 开机时硬盘可能还没挂载，交给 /etc/hotplug.d/block 事件再拉起
+boot() {
+	config_ready || return 0
+	load_config
+	if root_mounted; then
+		start
+	else
+		echo "nas-web: 存储未就绪，跳过开机自启（插入硬盘后会自动启动）"
+	fi
+}
+
+start_service() {
+	config_ready || {
+		echo "nas-web: 未找到 /etc/config/$PKG，请先运行 nasctl setup"
+		return 1
+	}
+	load_config
+	[ -x "$BIN" ] || { echo "nas-web: 找不到可执行文件 $BIN"; return 1; }
+	[ -f "$DB" ] || { echo "nas-web: 数据库 $DB 不存在，请先运行 nasctl setup"; return 1; }
+	[ -d "$ROOT" ] || { echo "nas-web: 目录 $ROOT 不存在（移动硬盘是否未挂载？）"; return 1; }
+
+	if ! root_mounted; then
+		echo "nas-web: 警告 $ROOT 不在已挂载设备上，可能读到空目录"
+	fi
+
+	[ -n "$CACHE" ] && mkdir -p "$CACHE" 2>/dev/null
+
+	set -- "$BIN" -d "$DB" -r "$ROOT" -a "$ADDR" -p "$PORT" \
+		--disableExec --imageProcessors "$THREADS" --tokenExpirationTime "$TTL"
+	[ -n "$CACHE" ] && set -- "$@" --cacheDir "$CACHE"
+	[ -n "$EXTRA" ] && set -- "$@" $EXTRA
+
+	procd_open_instance nas-web
+	procd_set_param command "$@"
+	# procd 的进程环境不带 HOME/USER，filebrowser 会因此去 exec getent（BusyBox 无此 applet）
+	procd_set_param env HOME=/root USER=root
+	procd_set_param respawn 3600 5 5
+	procd_set_param nice "$NICE"
+	procd_set_param limits nofile="2048 4096"
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param pidfile /var/run/nas-web.pid
+	procd_close_instance
+}
+
+# LuCI「保存并应用」的最后一环。链路是：
+#   rpcd uci apply -> /sbin/reload_config -> ubus call service event config.change(package=nas-web)
+# procd 只执行服务登记过的触发器，而登记表由 rc.common 的 _procd_close_service 调本函数生成
+# （dnsmasq 的 service_triggers 就是这么写的）。没有它，改了参数 pid 都不带变的。
+# 注意 /usr/share/ucitrack/*.json 在这一代固件上已经没人读了。
+service_triggers() {
+	procd_add_reload_trigger "$PKG"
+}
+
+reload_service() {
+	stop
+	start
+}

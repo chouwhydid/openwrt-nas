@@ -1,0 +1,24 @@
+{
+	"luci-app-nas-web": {
+		"description": "Grant UCI and service access for gl-inet-nas (轻 NAS)",
+		"read": {
+			"file": {
+				"/usr/bin/nasctl": [ "exec" ]
+			},
+			"ubus": {
+				"service": [ "list" ],
+				"rc": [ "list" ]
+			},
+			"uci": [ "nas-web" ]
+		},
+		"write": {
+			"file": {
+				"/usr/bin/nasctl": [ "exec" ]
+			},
+			"ubus": {
+				"rc": [ "init" ]
+			},
+			"uci": [ "nas-web" ]
+		}
+	}
+}

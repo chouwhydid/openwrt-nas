@@ -1,0 +1,10 @@
+#!/bin/sh
+# APKv3 post-install：安装完成后初始化一次。
+# 注意：apk 执行脚本时 cwd 是安装根目录，$1 是新版本号；脚本返回非 0 会把包标记为 broken，
+# 所以这里无论成败都 exit 0，失败信息已打印给用户。
+[ -x /usr/bin/nasctl ] || exit 0
+/usr/bin/nasctl setup ||
+	echo "nas-web: 自动初始化未完成（多半是移动硬盘未挂载），请稍后执行：nasctl setup --root /mnt/sda1"
+# LuCI 的菜单/ACL 定义由 rpcd 加载，装完重启一次才会出现在「NAS」下拉里
+/etc/init.d/rpcd restart 2>/dev/null
+exit 0
