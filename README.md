@@ -1,4 +1,4 @@
-# GL-NAS —— GL.iNet GL-MT3000 移动硬盘轻 NAS 插件
+# openwrt-nas —— GL.iNet GL-MT3000 移动硬盘轻 NAS 插件
 
 给跑 ImmortalWrt 的 GL-MT3000（512MB 内存 / 256MB NAND / USB 3.0）配的一整套局域网 NAS 网页服务：
 插上 2T 移动硬盘，手机和电脑用浏览器就能翻相册、看视频、传文件。
