@@ -14,6 +14,17 @@
 | 配置 | `/etc/config/nas-web`（UCI），LuCI 管理页与 `nasctl` 读写同一份 |
 | 管理页 | LuCI「NAS → 轻 NAS」：设置 + 状态（1.1 起自带） |
 
+**适配范围**
+
+| 项目 | 要求 |
+| --- | --- |
+| 固件 | OpenWrt / ImmortalWrt **25.12 及以上**（包管理器换成了 `apk`）。24.10 及更早仍是 `opkg`，`.apk` 装不上，得用 `package/build-ipk.sh` 打 `.ipk` |
+| CPU | **64 位 ARM（aarch64 / ARMv8）**。包里是 filebrowser 官方 `linux-arm64` 二进制，32 位 ARM（armv7，MT7621 那批）和 x86_64 跑不起来 |
+| 内存 | 实测基线 512MB。缩略图生成和 tus 上传都吃内存，128 / 256MB 的机器不建议 |
+| 实测机型 | **只有一台**：GL.iNet GL-MT3000（ImmortalWrt 25.12.2，`/etc/apk/arch` = `aarch64_cortex-a53`）。其他 aarch64 机型（ipq80xx、MT7986、Rockchip 等）按上面三条理论上可用，但**没有实测过** |
+
+也就是说：`apk` 系固件 + aarch64 可以试，装不上或跑不稳不一定是包的问题，也可能是机型差异——欢迎开 Issue，附上 `uname -m`、`cat /etc/apk/arch` 和 `cat /etc/os-release`。
+
 **能做**
 
 - 图片：网格相册 + 缩略图 + 大图预览、幻灯片；按目录浏览，按文件名搜索
