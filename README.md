@@ -31,58 +31,25 @@
 
 > 下文命令里的 `192.168.8.1` 是 ImmortalWrt 在 GL-MT3000 上的默认网关地址，请按你的实际路由器 IP 替换。
 
-## 装法一：LuCI 上传安装包（推荐，14MB）
+## 装法一：安装包（推荐，14MB）
 
-> 你的 ImmortalWrt **25.12.2 已改用 `apk`（APKv3）取代 `opkg`**，所以能装的产物是 `.apk`，
+> ImmortalWrt **25.12.2 已改用 `apk`（APKv3）取代 `opkg`**，所以能装的产物是 `.apk`，
 > 不是 `.ipk`（`.ipk` 会被 apk 直接报格式错误）。
 >
-> 另外 LuCI 的上传入口执行的是 `apk add /tmp/upload.apk`，**没有地方能加 `--allow-untrusted`**，
-> 未签名的包会直接报 `ERROR: /tmp/upload.apk: UNTRUSTED signature`。
-> 所以本项目的包是**签好名**的，公钥装进路由器一次之后，LuCI 界面就能直接点安装。
-
-### 一次性：把签名公钥装进路由器
+> 装的时候要带 `--allow-untrusted` 跳过签名校验。LuCI 的「系统 → 软件包 → 上传软件包」
+> 入口执行的是 `apk add /tmp/upload.apk`，**没有地方能加这个开关**，
+> 所以会直接报 `ERROR: /tmp/upload.apk: UNTRUSTED signature`——只能走命令行。
 
 ```sh
-# 首次 build 会自动生成 keys/gl-inet-nas.priv.pem（私钥，别外传）和 keys/gl-inet-nas.pub（公钥）
+# 1) 生成安装包（本机只要 python3 + openssl，路由器不需要联网）
 sh package/build-apk.sh
-scp keys/gl-inet-nas.pub root@192.168.8.1:/etc/apk/keys/
-```
+#    产物： dist/gl-inet-nas_1.1-r10_aarch64_cortex-a53.apk
 
-`/etc/apk/keys/` 里的文件名随便叫，apk v3 是按公钥指纹匹配的。这一步只做一次，
-以后重装、升级都不需要再传公钥。
-
-### 每次安装
-
-```sh
-# 1) 生成安装包（本机只要 python3 + openssl，不需要路由器联网）
-sh package/build-apk.sh
-#    产物： dist/gl-inet-nas_1.1-r10_aarch64_cortex-a53.apk（已签名）
-
-# 2) 传到路由器
-scp dist/gl-inet-nas_1.1-r10_aarch64_cortex-a53.apk root@192.168.8.1:/tmp/
-```
-
-然后二选一：
-
-- **LuCI 界面**：系统 → 软件包 →「上传软件包…」，选刚传上去的 `.apk` → 确认 → 安装。
-- **命令行**（等价，输出更全）：
-
-```sh
-ssh root@192.168.8.1 'apk add /tmp/gl-inet-nas_1.1-r10_aarch64_cortex-a53.apk'
-```
-
-### 不想放公钥：命令行绕过签名校验
-
-LuCI 的上传入口没有传开关的地方，所以这条路只能走命令行（本次实机就是用它装的）：
-
-```sh
-# 传包：ImmortalWrt 精简掉 sftp-server，macOS 的新版 scp 必须加 -O 退回传统协议
+# 2) 传包并安装
+#    ImmortalWrt 精简掉了 sftp-server，macOS 的新版 scp 必须加 -O 退回传统协议
 scp -O dist/gl-inet-nas_1.1-r10_aarch64_cortex-a53.apk root@192.168.8.1:/tmp/
 ssh root@192.168.8.1 'apk add --allow-untrusted /tmp/gl-inet-nas_1.1-r10_aarch64_cortex-a53.apk'
 ```
-
-`--allow-untrusted` 直接跳过信任判定，所以签不签名都无所谓（`NOSIGN=1 sh package/build-apk.sh`
-打出来的未签名包同样装得上）。区别只在于：放了公钥就能在 LuCI 界面点安装，不放就每次都得敲命令行。
 
 
 安装尾部的 `post-install` 会自动跑一次 `nasctl setup`：探测最大的外接盘 → 写
@@ -182,12 +149,8 @@ service_triggers() {
 ### 重新打包
 
 改了 `nasctl`、init/hotplug 脚本或 `README.md` 之后，重跑 `sh package/build-apk.sh` 即可，
-脚本会自动做结构校验（APKv3 容器、包 id 哈希、签名可用公钥验证、载荷逐字节比对、`.list` 清单）。
+脚本会自动做结构校验（APKv3 容器、包 id 哈希、载荷逐字节比对、`.list` 清单）。
 版本号可以传参：`sh package/build-apk.sh 1.1-r10`。
-
-**私钥 `keys/gl-inet-nas.priv.pem` 请备份好**：它和这个包是一对，丢了就得往路由器
-`/etc/apk/keys/` 再放一次新公钥（旧的可以删掉）；外泄则别人能签出你路由器无条件信任的包。
-不要把它和 `dist/` 一起发给别人，要分享就只给 `keys/gl-inet-nas.pub` 和 `.apk`。
 
 `package/build-ipk.sh` 只服务于仍在用 opkg 的老固件（ImmortalWrt 24.10 及更早），25.12 上装了会失败。
 
@@ -337,7 +300,7 @@ filebrowser 的账号存在 bbolt 单文件库里，**打开时独占加锁**。
 
 | 现象 | 处理 |
 | --- | --- |
-| `ERROR: …: UNTRUSTED signature` | 公钥没进 `/etc/apk/keys/`（见「一次性：把签名公钥装进路由器」），或包是 `NOSIGN=1` 打的 —— 后者只能 `apk add --allow-untrusted` |
+| `ERROR: …: UNTRUSTED signature` | `apk add` 漏了 `--allow-untrusted`；LuCI 的上传入口加不了这个开关，只能走命令行 |
 | `ash: /usr/libexec/sftp-server: not found` | 固件没带 sftp-server：macOS 的 scp 默认走 SFTP，加 `-O` 用传统协议重传（`scp -O …`） |
 | LuCI 上传后没反应/报解析错误 | 确认传的是 `.apk` 而不是 `.ipk`；25.12 的包管理器不认 `.ipk` |
 | 装完端口没监听 | `nasctl logs`；十有八九是 `root` 没挂载或路径写错 |
@@ -384,9 +347,6 @@ sh uninstall.sh --purge-cache  # 顺带删掉 .nas-web-cache
 | `keys/`（APK 签名密钥对） | 首次 `sh package/build-apk.sh` 自动生成 |
 | `dist/*.apk` | `sh package/build-apk.sh` |
 
-换成自己的密钥打包时，`/etc/apk/keys/` 里装的公钥也要跟着换成你新生成的那把，
-否则路由器会报 `UNTRUSTED signature`。私钥任何时候都不要提交到公开仓库。
-
-**免责**：本项目会写入 `/etc/init.d`、`/etc/apk/keys`、`/etc/config` 和 LuCI 资源目录，并会重启 rpcd。
+**免责**：本项目会写入 `/etc/init.d`、`/etc/config` 和 LuCI 资源目录，并会重启 rpcd。
 动手前请确认能 SSH 进路由器（`nasctl` 和卸载脚本都在包里，出问题能自救）。
 设备变砖、数据丢失等后果由使用者自行承担；本插件不会删除或改写硬盘上的文件，但重要数据请先自行备份。
